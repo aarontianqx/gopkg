@@ -6,12 +6,16 @@ import (
 	"fmt"
 	"log/slog"
 	"runtime"
-	"strings"
 	"time"
 
 	"github.com/aarontianqx/gopkg/common"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
+)
+
+const (
+	maxLogSQLRunes     = 2000
+	sqlTruncatedMarker = "...(truncated)"
 )
 
 // Logger implements gorm's logger.Interface.
@@ -25,72 +29,45 @@ type Logger struct {
 	SkipErrRecordNotFound bool
 	SkipErrDuplicatedKey  bool
 	TraceSQL              bool
+	// CallerSkipPrefixes lists additional file path substrings to skip when resolving the
+	// log caller, such as gorm-gen generated query directories (e.g. "internal/data/query").
+	CallerSkipPrefixes []string
 }
 
 // Ensure Logger implements the gorm logger interface
 var _ logger.Interface = (*Logger)(nil)
 
-// callerSkipPrefixes acts as a whitelist mechanism: any file path containing these strings
-// will be explicitly skipped during source tracing.
-var callerSkipPrefixes = []string{
-	"gorm.io/", // Built-in rule to intercept gorm framework code
+// defaultCallerSkipPrefixes skips gorm framework code and this logger wrapper itself.
+var defaultCallerSkipPrefixes = []string{
+	"gorm.io/",
 }
 
 func init() {
-	// Dynamically retrieve the absolute path of the current logger.go file using runtime.Caller.
-	// Add it as an "intercept feature" to the whitelist. This ensures that even when used
-	// as an independent module, it can automatically filter its own wrapper stack layers.
 	_, file, _, ok := runtime.Caller(0)
 	if ok {
-		callerSkipPrefixes = append(callerSkipPrefixes, file)
+		defaultCallerSkipPrefixes = append(defaultCallerSkipPrefixes, file)
 	}
 }
 
-// callerPC walks the call stack, skipping framework and current component layers,
-// and returns the program counter (PC) corresponding to the business application layer.
-func callerPC(skip int) uintptr {
-	const maxDepth = 25
-	var pcs [maxDepth]uintptr
-	n := runtime.Callers(skip, pcs[:])
-	frames := runtime.CallersFrames(pcs[:n])
-
-	for {
-		frame, more := frames.Next()
-		if !isInternalFrame(frame.File) {
-			return frame.PC
-		}
-		if !more {
-			break
-		}
+func (l *Logger) callerSkipPrefixes() []string {
+	if len(l.CallerSkipPrefixes) == 0 {
+		return defaultCallerSkipPrefixes
 	}
-	return 0
-}
-
-func isInternalFrame(file string) bool {
-	for _, prefix := range callerSkipPrefixes {
-		if strings.Contains(file, prefix) {
-			return true
-		}
-	}
-	return false
+	prefixes := make([]string, 0, len(defaultCallerSkipPrefixes)+len(l.CallerSkipPrefixes))
+	prefixes = append(prefixes, defaultCallerSkipPrefixes...)
+	prefixes = append(prefixes, l.CallerSkipPrefixes...)
+	return prefixes
 }
 
 // logWithCaller retrieves the actual PC address, wraps it in an slog.Record,
 // and directly dispatches it.
-func logWithCaller(ctx context.Context, level slog.Level, msg string, attrs ...any) {
-	// Retrieve the context logger for business use
-	log := common.LoggerCtx(ctx)
-	if !log.Enabled(ctx, level) {
+func (l *Logger) logWithCaller(ctx context.Context, level slog.Level, msg string, attrs ...any) {
+	if !common.LoggerCtx(ctx).Enabled(ctx, level) {
 		return
 	}
-
-	// skip = 3: runtime.Callers -> callerPC -> logWithCaller -> Info/Warn/Error/Trace
-	pc := callerPC(3)
-
-	r := slog.NewRecord(time.Now(), level, msg, pc)
-	r.Add(attrs...)
-
-	_ = log.Handler().Handle(ctx, r)
+	// skip = 3: runtime.Callers -> common.CallerPC -> logWithCaller -> Info/Warn/Error/Trace
+	pc := common.CallerPC(l.callerSkipPrefixes(), 3)
+	common.LogWithPC(ctx, pc, level, msg, attrs...)
 }
 
 // LogMode log mode
@@ -100,17 +77,17 @@ func (l *Logger) LogMode(level logger.LogLevel) logger.Interface {
 
 // Info print info
 func (l *Logger) Info(ctx context.Context, msg string, data ...interface{}) {
-	logWithCaller(ctx, slog.LevelInfo, fmt.Sprintf(msg, data...))
+	l.logWithCaller(ctx, slog.LevelInfo, fmt.Sprintf(msg, data...))
 }
 
 // Warn print warn messages
 func (l *Logger) Warn(ctx context.Context, msg string, data ...interface{}) {
-	logWithCaller(ctx, slog.LevelWarn, fmt.Sprintf(msg, data...))
+	l.logWithCaller(ctx, slog.LevelWarn, fmt.Sprintf(msg, data...))
 }
 
 // Error print error messages
 func (l *Logger) Error(ctx context.Context, msg string, data ...interface{}) {
-	logWithCaller(ctx, slog.LevelError, fmt.Sprintf(msg, data...))
+	l.logWithCaller(ctx, slog.LevelError, fmt.Sprintf(msg, data...))
 }
 
 // Trace print sql message
@@ -118,15 +95,31 @@ func (l *Logger) Trace(ctx context.Context, begin time.Time, fc func() (sql stri
 	elapsed := time.Since(begin)
 	elapsedMs := float64(elapsed) / float64(time.Millisecond)
 	sql, rows := fc()
+	sql = truncateSQL(sql)
 
 	switch {
 	case err != nil &&
 		(!errors.Is(err, gorm.ErrRecordNotFound) || !l.SkipErrRecordNotFound) &&
-		(!errors.Is(err, gorm.ErrDuplicatedKey) || !l.SkipErrDuplicatedKey):
-		logWithCaller(ctx, slog.LevelError, "gorm trace", "err", err, "elapsed_ms", elapsedMs, "rows", rows, "sql", sql)
+		(!errors.Is(err, gorm.ErrDuplicatedKey) || !l.SkipErrDuplicatedKey) &&
+		!errors.Is(err, context.Canceled) &&
+		!errors.Is(err, context.DeadlineExceeded):
+		l.logWithCaller(ctx, slog.LevelError, "gorm trace", "err", err, "elapsed_ms", elapsedMs, "rows", rows, "sql", sql)
 	case elapsed > l.SlowThreshold && l.SlowThreshold != 0:
-		logWithCaller(ctx, slog.LevelWarn, "gorm slow query", "elapsed_ms", elapsedMs, "threshold", l.SlowThreshold, "rows", rows, "sql", sql)
+		l.logWithCaller(ctx, slog.LevelWarn, "gorm slow query", "elapsed_ms", elapsedMs, "threshold", l.SlowThreshold, "rows", rows, "sql", sql)
 	case l.TraceSQL:
-		logWithCaller(ctx, slog.LevelDebug, "gorm trace", "elapsed_ms", elapsedMs, "rows", rows, "sql", sql)
+		l.logWithCaller(ctx, slog.LevelDebug, "gorm trace", "elapsed_ms", elapsedMs, "rows", rows, "sql", sql)
 	}
+}
+
+// truncateSQL caps the logged SQL on a rune boundary so oversized statements
+// do not get cut mid-line by the log collector and break JSON parsing.
+func truncateSQL(sql string) string {
+	runes := 0
+	for i := range sql {
+		if runes == maxLogSQLRunes {
+			return sql[:i] + sqlTruncatedMarker
+		}
+		runes++
+	}
+	return sql
 }
