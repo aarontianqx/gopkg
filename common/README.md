@@ -31,6 +31,8 @@ func main() {
         logimpl.WithAddSource(true),        // Include source file and line numbers
         logimpl.WithOutput(os.Stdout),      // Output destination
         logimpl.WithFormat("json"),         // "json" or "text"
+        // Optional: lower canceled ERROR logs (dropped when below WithLevel)
+        logimpl.WithContextCanceledLevel(slog.LevelDebug),
     )
     
     // Use the logger anywhere in your code
@@ -40,3 +42,5 @@ func main() {
     common.LoggerCtx(ctx).Debug("Processing request", "method", "GET")
 } 
 ```
+
+`WithContextCanceledLevel` is opt-in and only lowers `ERROR` (or higher) records whose single top-level `"err"` attribute is an `error` value that reaches `context.Canceled` through standard `errors.Unwrap` steps. It never raises a record's level; anything else (multi-cause errors, multiple `"err"` attributes, other keys, `err.Error()` strings, attributes bound via `logger.With`) keeps its original level. Pass errors as structured `"err"` values rather than strings.
