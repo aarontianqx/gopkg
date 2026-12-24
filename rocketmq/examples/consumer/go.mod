@@ -3,7 +3,7 @@ module consumer
 go 1.24.0
 
 require (
-	github.com/aarontianqx/gopkg/common v0.0.7
+	github.com/aarontianqx/gopkg/common v0.1.0
 	github.com/aarontianqx/gopkg/rocketmq v0.0.0
 )
 

@@ -26,9 +26,10 @@ type ConsumerConfig struct {
 	AccessSecret      string                 // Access Secret for authentication
 	TagExpression     string                 // Tag filtering expression, e.g., "tag1 || tag2" (optional)
 	MaxMessageNum     int32                  // Maximum number of messages to receive in a single poll (default: 32)
-	InvisibleDuration time.Duration          // Message invisible duration after being pulled (default: 30s). This is used as the await time for Receive calls.
+	InvisibleDuration time.Duration          // Message invisible duration after being pulled (default: 30s)
 	WorkerNum         int                    // Number of concurrent workers for message processing (default: 1)
 	ErrorClassifier   ConsumeErrorClassifier // Optional consume error classifier. Nil keeps default requeue behavior.
+	PrefetchCount     *int                   // Extra messages beyond workers (nil: default, 0: disabled).
 }
 
 // toRocketMQConfig converts ProducerConfig to rmq_client.Config

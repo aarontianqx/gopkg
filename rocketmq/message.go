@@ -23,6 +23,8 @@ type Message struct {
 	Body []byte
 	// Properties contains custom key-value pairs attached to the message
 	Properties map[string]string
+	// DeliveryAttempt is the broker delivery count of a received message (consume-side only; 0 means unknown).
+	DeliveryAttempt int32
 }
 
 // toRocketMQMessage converts our Message to the underlying SDK message type for sending.
@@ -58,10 +60,11 @@ func (m *Message) toRocketMQDelayMessage(delay time.Duration) *rmq_client.Messag
 // fromMessageView converts an SDK MessageView (received message) to our Message type.
 func fromMessageView(mv *rmq_client.MessageView) *Message {
 	msg := &Message{
-		Topic:      mv.GetTopic(),
-		Body:       mv.GetBody(),
-		Keys:       mv.GetKeys(),
-		Properties: mv.GetProperties(),
+		Topic:           mv.GetTopic(),
+		Body:            mv.GetBody(),
+		Keys:            mv.GetKeys(),
+		Properties:      mv.GetProperties(),
+		DeliveryAttempt: mv.GetDeliveryAttempt(),
 	}
 	if tag := mv.GetTag(); tag != nil {
 		msg.Tag = *tag

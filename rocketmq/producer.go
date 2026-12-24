@@ -25,12 +25,10 @@ type IProducer interface {
 	GetID() string
 }
 
-// producer is a wrapper around the RocketMQ client producer,
-// managing its lifecycle and an association with the global wait group for graceful shutdown.
+// producer wraps the RocketMQ producer client; Close is idempotent.
 type producer struct {
 	id       string
 	client   rmq_client.Producer
-	wg       *sync.WaitGroup
 	stopOnce sync.Once
 }
 
@@ -101,8 +99,7 @@ func (p *producer) SendDelayAsync(ctx context.Context, msg *Message, delay time.
 	})
 }
 
-// Close gracefully shuts down the producer.
-// It ensures that wg.Done() is called exactly once for producers managed by RegisterProducer.
+// Close gracefully shuts down the producer once and removes it from the registry after stopping.
 func (p *producer) Close() error {
 	log := common.Logger() // Use a general logger as context might be done.
 	var err error
@@ -115,15 +112,8 @@ func (p *producer) Close() error {
 			log.Info("Producer client stopped successfully.", "id", p.id)
 		}
 
-		// Remove from global producers map if registered
 		if p.id != "" {
 			removeProducer(p.id)
-		}
-
-		// wg is non-nil only for producers created via RegisterProducer.
-		if p.wg != nil {
-			p.wg.Done()
-			log.Debug("Producer called wg.Done().", "id", p.id)
 		}
 	})
 	return err

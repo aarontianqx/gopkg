@@ -3,6 +3,7 @@ package rocketmq
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,7 +37,7 @@ type consumerProxy struct {
 	errorClassifier   ConsumeErrorClassifier
 	mu                sync.Mutex // Protects session field
 	workerNum         int        // Number of concurrent workers
-	prefetchSize      int        // Buffered prefetch queue size
+	inFlightSlots     chan struct{}
 	session           *consumerSession
 	sessionSeq        atomic.Uint64
 }
@@ -48,8 +49,9 @@ type consumerSession struct {
 	seq    uint64
 }
 
-// StartDaemon runs the consumer event loop in a goroutine
+// StartDaemon runs the consumer event loop until ctx is canceled, then stops any active session.
 func (proxy *consumerProxy) StartDaemon(ctx context.Context) {
+	defer consumerWg.Done()
 	jobCtx := logimpl.ContextWithBaseLogInfo(ctx, &logimpl.BaseLogInfo{
 		RequestID:     common.GenLogID(), // Set a unique request ID for the daemon goroutine to track its lifecycle
 		JobName:       proxy.jobName,
@@ -67,22 +69,26 @@ func (proxy *consumerProxy) StartDaemon(ctx context.Context) {
 	for {
 		select {
 		case <-ticker.C:
-			// Check if switch state has changed
-			if s := GetConsumerSwitch(proxy.jobName); s != switchConsume {
-				switchConsume = s
-				if switchConsume {
-					log.Info("Consumer switch enabled, starting consumer.")
-					proxy.startSession(jobCtx)
-				} else {
+			enabled := GetConsumerSwitch(proxy.jobName)
+			wasEnabled := switchConsume
+			switchConsume = enabled
+			if !enabled {
+				if wasEnabled {
 					log.Info("Consumer switch disabled, stopping consumer session.")
 					proxy.stopSession(jobCtx)
 				}
+				continue
 			}
-
-			if switchConsume && !proxy.isStarted() {
+			// One start attempt per tick, skipped once ctx is canceled.
+			if ctx.Err() != nil || proxy.isStarted() {
+				continue
+			}
+			if wasEnabled {
 				log.Info("Consumer switch is enabled, trying to recover consumer session.")
-				proxy.startSession(jobCtx)
+			} else {
+				log.Info("Consumer switch enabled, starting consumer.")
 			}
+			proxy.startSession(jobCtx)
 
 		case <-ctx.Done():
 			log.Info("Context cancelled, stopping consumer session.")
@@ -157,7 +163,6 @@ func (proxy *consumerProxy) startSession(ctx context.Context) {
 	proxy.session = session
 	proxy.mu.Unlock()
 
-	globalWg.Add(1)
 	log.Info("Consumer client started and subscribed successfully, launching message processor.", "sessionSeq", sessionSeq)
 	go proxy.runSession(sessionCtx, session)
 }
@@ -170,13 +175,12 @@ func (proxy *consumerProxy) isStarted() bool {
 }
 
 func (proxy *consumerProxy) runSession(ctx context.Context, session *consumerSession) {
-	defer globalWg.Done()
 	defer common.Recovery(ctx)
 	log := common.LoggerCtx(ctx)
 	defer close(session.done)
 	log.Info("Consumer session pipeline started.", "sessionSeq", session.seq)
 
-	prefetchCh := make(chan *rmq_client.MessageView, proxy.prefetchSize)
+	prefetchCh := make(chan *rmq_client.MessageView, cap(proxy.inFlightSlots))
 
 	var pipelineWg sync.WaitGroup
 
@@ -186,7 +190,7 @@ func (proxy *consumerProxy) runSession(ctx context.Context, session *consumerSes
 		proxy.fetchLoop(ctx, session.client, prefetchCh)
 	}()
 
-	for workerID := 0; workerID < max(proxy.workerNum, 1); workerID++ {
+	for range proxy.workerNum {
 		pipelineWg.Add(1)
 		go func() {
 			defer pipelineWg.Done()
@@ -214,27 +218,27 @@ func (proxy *consumerProxy) fetchLoop(ctx context.Context, client rmq_client.Sim
 	log := common.LoggerCtx(ctx)
 
 	for {
-		receiveNum, ok := proxy.nextReceiveNum(ctx, prefetchCh)
+		receiveNum, ok := proxy.acquireInFlight(ctx)
 		if !ok {
 			return
 		}
+		if ctx.Err() != nil {
+			proxy.releaseInFlight(receiveNum)
+			return
+		}
 
+		start := time.Now()
 		msgs, err := client.Receive(ctx, receiveNum, proxy.invisibleDuration)
 		if err != nil {
+			proxy.releaseInFlight(receiveNum)
 			if ctx.Err() != nil || errors.Is(err, context.Canceled) {
 				return
 			}
 
-			if errRpc, ok := rmq_client.AsErrRpcStatus(err); ok && errRpc.GetCode() == int32(v2.Code_MESSAGE_NOT_FOUND) {
-				select {
-				case <-ctx.Done():
+			if isIdleReceiveErr(err) {
+				if !waitIdleBackoff(ctx, start) {
 					return
-				case <-time.After(100 * time.Millisecond):
 				}
-				continue
-			}
-
-			if strings.Contains(err.Error(), "CODE=DEADLINE_EXCEEDED") {
 				continue
 			}
 
@@ -247,14 +251,17 @@ func (proxy *consumerProxy) fetchLoop(ctx context.Context, client rmq_client.Sim
 			continue
 		}
 
+		proxy.releaseInFlight(receiveNum - int32(len(msgs)))
 		if len(msgs) == 0 {
+			if !waitIdleBackoff(ctx, start) {
+				return
+			}
 			continue
 		}
 
 		log.Debug("Received messages.", "count", len(msgs))
 		for _, msg := range msgs {
-			// Once fetched from broker, the message must be handed to workers.
-			// Do not abort midway and leave a partial batch to be redelivered later.
+			// Hand the whole fetched batch to workers; do not abort midway.
 			prefetchCh <- msg
 		}
 
@@ -265,17 +272,85 @@ func (proxy *consumerProxy) fetchLoop(ctx context.Context, client rmq_client.Sim
 	}
 }
 
-func (proxy *consumerProxy) nextReceiveNum(ctx context.Context, prefetchCh <-chan *rmq_client.MessageView) (int32, bool) {
-	for {
-		freeSlots := cap(prefetchCh) - len(prefetchCh)
-		if freeSlots > 0 {
-			return min(proxy.maxMessageNum, int32(freeSlots)), true
-		}
+const (
+	batchCoalesceTimeout = 10 * time.Millisecond
+	receiveIdleBackoff   = 100 * time.Millisecond
+)
 
+// isIdleReceiveErr matches empty-poll statuses returned by the SDK on an idle long poll.
+func isIdleReceiveErr(err error) bool {
+	if errRpc, ok := rmq_client.AsErrRpcStatus(err); ok && errRpc.GetCode() == int32(v2.Code_MESSAGE_NOT_FOUND) {
+		return true
+	}
+	return strings.Contains(err.Error(), "CODE=DEADLINE_EXCEEDED")
+}
+
+// waitIdleBackoff waits out receiveIdleBackoff only when Receive returned faster than that.
+func waitIdleBackoff(ctx context.Context, start time.Time) bool {
+	remaining := receiveIdleBackoff - time.Since(start)
+	if remaining <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(remaining)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+// Coalesce free slots only while workers still have queued work.
+func (proxy *consumerProxy) acquireInFlight(ctx context.Context) (int32, bool) {
+	maxBatch := proxy.maxMessageNum
+	extra := cap(proxy.inFlightSlots) - proxy.workerNum
+	target := int32(min(int(maxBatch), (extra+1)/2))
+
+	select {
+	case proxy.inFlightSlots <- struct{}{}:
+	case <-ctx.Done():
+		return 0, false
+	}
+	n := proxy.takeFreeSlots(1, maxBatch)
+	if n >= target {
+		return n, true
+	}
+
+	timer := time.NewTimer(batchCoalesceTimeout)
+	defer timer.Stop()
+	for n < target {
 		select {
+		case proxy.inFlightSlots <- struct{}{}:
+			n = proxy.takeFreeSlots(n+1, maxBatch)
+		case <-timer.C:
+			return n, true
 		case <-ctx.Done():
+			proxy.releaseInFlight(n)
 			return 0, false
-		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	return n, true
+}
+
+func (proxy *consumerProxy) takeFreeSlots(n, limit int32) int32 {
+	for n < limit {
+		select {
+		case proxy.inFlightSlots <- struct{}{}:
+			n++
+		default:
+			return n
+		}
+	}
+	return n
+}
+
+func (proxy *consumerProxy) releaseInFlight(n int32) {
+	for ; n > 0; n-- {
+		select {
+		case <-proxy.inFlightSlots:
+		default:
+			return
 		}
 	}
 }
@@ -283,6 +358,7 @@ func (proxy *consumerProxy) nextReceiveNum(ctx context.Context, prefetchCh <-cha
 func (proxy *consumerProxy) workerLoop(client rmq_client.SimpleConsumer, prefetchCh <-chan *rmq_client.MessageView) {
 	for mv := range prefetchCh {
 		proxy.consumeSingleAndAck(client, mv)
+		proxy.releaseInFlight(1)
 	}
 }
 
@@ -290,36 +366,48 @@ func (proxy *consumerProxy) consumeSingleAndAck(client rmq_client.SimpleConsumer
 	ctx := buildConsumeContext(proxy, mv)
 	defer common.Recovery(ctx)
 
-	// Convert SDK MessageView to our unified Message type
 	msg := fromMessageView(mv)
 	log := common.LoggerCtx(ctx).With("tag", msg.Tag, "keys", msg.Keys, "messageGroup", msg.MessageGroup)
 
-	log.Info("Handling message.")
-	if err := proxy.handler(ctx, msg); err != nil {
-		if bizErr, ok := errext.AsBizError(err); ok {
-			log.Error("failed to handle message.",
-				"err", err,
-				"errcode", bizErr.Code(),
-				"errtrace", bizErr.StackTrace().String(),
-			)
-		} else {
-			log.Error("failed to handle message.", "err", err)
+	log.Info("Handling message.", "attempt", msg.DeliveryAttempt)
+	handleErr := proxy.handler(ctx, msg)
+	action := ConsumeErrorActionAck
+	if handleErr != nil {
+		action = proxy.classifyConsumeError(ctx, msg, handleErr)
+		if action != ConsumeErrorActionAck {
+			log.Error("failed to handle message, message left unacked for redelivery.", consumeOutcomeAttrs(action, msg.DeliveryAttempt, handleErr, nil)...)
+			return
 		}
-		if proxy.classifyConsumeError(ctx, msg, err) == ConsumeErrorActionAck {
-			if ackErr := client.Ack(ctx, mv); ackErr != nil {
-				log.Error("failed to ack message after consume error", "err", ackErr)
-			} else {
-				log.Warn("Message acked due to consume error policy.", "action", "ack")
-			}
-		}
+	}
+
+	// The SDK's Ack can return nil on non-OK broker statuses.
+	if ackErr := client.Ack(ctx, mv); ackErr != nil {
+		log.Error("failed to ack message", consumeOutcomeAttrs(action, msg.DeliveryAttempt, handleErr, ackErr)...)
 		return
 	}
-
-	if err := client.Ack(ctx, mv); err != nil {
-		log.Error("failed to ack message", "err", err)
+	if handleErr != nil {
+		log.Error("failed to handle message, ack called per policy.", consumeOutcomeAttrs(action, msg.DeliveryAttempt, handleErr, nil)...)
+		return
 	}
+	log.Debug("Message handled.", "attempt", msg.DeliveryAttempt)
+}
 
-	log.Info("Message processed and Acked successfully.")
+func consumeOutcomeAttrs(action ConsumeErrorAction, attempt int32, handleErr, ackErr error) []any {
+	name := "requeue"
+	if action == ConsumeErrorActionAck {
+		name = "ack"
+	}
+	err := handleErr
+	if err == nil {
+		err = ackErr
+	} else if ackErr != nil {
+		err = fmt.Errorf("handle: %w, ack: %w", handleErr, ackErr)
+	}
+	attrs := []any{"attempt", attempt, "action", name, "err", err}
+	if b, ok := errext.AsBizError(handleErr); ok {
+		attrs = append(attrs, "errcode", b.Code(), "errtrace", b.StackTrace().String())
+	}
+	return attrs
 }
 
 func (proxy *consumerProxy) classifyConsumeError(ctx context.Context, msg *Message, err error) ConsumeErrorAction {
@@ -349,16 +437,7 @@ func (proxy *consumerProxy) stopSession(ctx context.Context) {
 	log.Info("Consumer session stopped.", "sessionSeq", session.seq)
 }
 
-func (proxy *consumerProxy) resolvePrefetchSize() int {
-	if proxy.prefetchSize > 0 {
-		return proxy.prefetchSize
-	}
-
-	base := max(proxy.workerNum*2, int(proxy.maxMessageNum))
-	return max(base, 1)
-}
-
-func (proxy *consumerProxy) withResolvedDefaults() {
+func (proxy *consumerProxy) withResolvedDefaults(prefetchCount *int) {
 	if proxy.maxMessageNum <= 0 {
 		proxy.maxMessageNum = 32
 	}
@@ -368,5 +447,9 @@ func (proxy *consumerProxy) withResolvedDefaults() {
 	if proxy.workerNum <= 0 {
 		proxy.workerNum = 1
 	}
-	proxy.prefetchSize = proxy.resolvePrefetchSize()
+	extra := max(2*proxy.workerNum, int(proxy.maxMessageNum))
+	if prefetchCount != nil && *prefetchCount >= 0 {
+		extra = *prefetchCount
+	}
+	proxy.inFlightSlots = make(chan struct{}, proxy.workerNum+extra)
 }

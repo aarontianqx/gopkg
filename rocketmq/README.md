@@ -260,8 +260,10 @@ isEnabled := rocketmq.GetConsumerSwitch("my-consumer")
 ## Important Implementation Notes
 
 1. **Pipeline Processing**: The consumer uses a fetch-worker pipeline:
-   - `FetchLoop` pulls messages in batches using `MaxMessageNum`, bounded by prefetch queue free slots
-   - A buffered prefetch queue decouples network IO from business handling
+   - All modes bound total in-flight messages (processing + prefetched and queued) to `WorkerNum + extra` via in-flight slots; the prefetch channel only transfers and buffers messages (capacity equals the in-flight cap)
+   - `extra` defaults to `max(2*WorkerNum, MaxMessageNum)` when `PrefetchCount` is `nil` or negative, and equals `N` when `PrefetchCount` is `N >= 0`. The default in-flight cap matches `v0.1.4` (older versions such as `v0.1.0` fetched only for idle workers and had a smaller cap), but fetch timing and batch sizes may differ because slots now also count messages being processed
+   - Each `Receive` waits for one free slot (cancelable) and coalesces free slots for up to 10ms while the batch is below `min(MaxMessageNum, ceil(extra/2))` and workers still have queued work, never exceeding `MaxMessageNum`. Unused slots are returned on cancel, receive errors, empty or partial batches; each slot is released after handling and Ack finish
+   - Use `PrefetchCount = 0` (no extra prefetch) for long-running handlers whose runtime is close to `InvisibleDuration`, so queued messages do not burn their invisibility window while all workers are busy
    - A fixed worker pool (`WorkerNum`) processes and ACKs messages in parallel
 
 2. **Configuration Options**:
@@ -269,22 +271,22 @@ isEnabled := rocketmq.GetConsumerSwitch("my-consumer")
    - `InvisibleDuration`: Message invisible duration after being pulled (default: 30s)
    - `WorkerNum`: Number of concurrent workers for message processing (default: 1)
    - `ErrorClassifier`: Optional callback to classify consume errors into `Ack` or `Requeue`
+   - `PrefetchCount`: Optional `*int` for extra in-flight messages beyond workers (`nil` or negative: `max(2*WorkerNum, MaxMessageNum)`, `0`: disabled, `N > 0`: up to `N` extra)
 
-3. **Graceful Shutdown**: The consumer ensures clean shutdown in all scenarios:
-   - Session context cancellation interrupts blocking `Receive` calls immediately
-   - Once a batch is fetched, it is fully handed to workers before fetch loop exits
-   - Prefetched and in-flight messages are drained through the pipeline before client stop
-   - `StartDaemon` acts as the single lifecycle controller for session start/stop
+3. **Graceful Shutdown**: Cancel the context passed to `StartAllConsumers` before calling `WaitStop`:
+   - `WaitStop` first waits for every consumer daemon started by `StartAllConsumers` (including any starting or recovering session) to exit, so consumers draining in-flight messages can still publish follow-up messages. Each daemon tick attempts at most one start and skips new starts once canceled, but an SDK `Start` already in progress cannot be interrupted by cancellation and `WaitStop` waits for it to return
+   - It then waits for in-flight `RegisterProducer` calls to finish, snapshots all registered producers, and closes them outside locks. Registrations that start after this snapshot belong to the next lifecycle and can be used and closed normally
+   - Session context cancellation interrupts blocking `Receive` calls immediately; fetched batches are handed to workers and drained before the client stops
+   - Producers are not closed by context cancellation; `Close` stops synchronously once and unregisters the producer only after stopping
 
 4. **Error Handling**: Common RocketMQ errors are handled gracefully:
-   - No available messages: continues polling
-   - Network timeouts: logs and retries
-   - Other errors: logs and retries after a brief delay
-   - Handler errors are logged with structured fields; for `BizError`, logs include `errcode` and `errtrace`
-   - Consume action after handler errors is configurable via `ErrorClassifier`:
-     - `ConsumeErrorActionRequeue`: leave message unacked for redelivery
-     - `ConsumeErrorActionAck`: ack message even on handler error
+   - On handler error, `ErrorClassifier` runs once and the consumer logs a single ERROR outcome with `attempt` (`Message.DeliveryAttempt`), `action` (`ack` / `requeue`), `err`, and for `BizError` also `errcode` and `errtrace`. Ack is only a delivery decision; handlers should return `nil` for expected skips:
+     - `ConsumeErrorActionAck`: call Ack and log ERROR; if Ack also returns an error, `err` is a multi-cause error (`handle: %w, ack: %w`) with BizError metadata still taken from the handler error
+     - `ConsumeErrorActionRequeue` (default, and any unrecognized action): leave the message unacked for redelivery and log ERROR
+   - Before invoking the handler, logs `Handling message.` at Info with `attempt`, tracing fields and `tag`/`keys`/`messageGroup` (never the raw body). On handler success, a failed Ack logs ERROR and completion logs a single Debug line. Because the SDK's `Ack` can return `nil` for some non-OK broker statuses, logs do not claim broker confirmation
    - Built-in classifier: `BizErrorNonRetryableClassifier` (acks common non-retryable business status codes)
+   - Empty batches, SDK `MESSAGE_NOT_FOUND`, and SDK `CODE=DEADLINE_EXCEEDED` text returned in under 100ms back off cancelably up to 100ms (counted from the start of `Receive`); polls that already took 100ms or more retry immediately. Go/gRPC `DeadlineExceeded` (including wrapped) and other receive errors keep the Warn + 3s backoff; context cancellation exits immediately
+   - `Message.DeliveryAttempt` is populated only on consumed messages (1 on first delivery, `0` when the broker does not provide it) and is never sent on the wire. Bounded-retry logic must handle `0` explicitly so an unknown attempt never retries forever
 
 5. **Producer Lifecycle**: Producers are managed centrally:
    - Synchronous, asynchronous, and delayed message sending

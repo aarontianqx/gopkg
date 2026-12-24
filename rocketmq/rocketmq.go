@@ -10,12 +10,13 @@ import (
 )
 
 var (
-	globalWg    sync.WaitGroup
-	switchMap   sync.Map
-	consumers   = make(map[string]*consumerProxy)
-	producers   = make(map[string]IProducer)
-	registerMu  sync.Mutex
-	producersMu sync.RWMutex
+	consumerWg          sync.WaitGroup
+	switchMap           sync.Map
+	consumers           = make(map[string]*consumerProxy)
+	producers           = make(map[string]IProducer)
+	registerMu          sync.Mutex
+	producerLifecycleMu sync.RWMutex
+	producersMu         sync.Mutex
 )
 
 // RegisterConsumer registers a consumer without starting it
@@ -47,7 +48,7 @@ func RegisterConsumer(ctx context.Context, consumer IConsumer, defaultStart bool
 	} else {
 		proxy.filterExpression = rmq_client.NewFilterExpression(config.TagExpression)
 	}
-	proxy.withResolvedDefaults()
+	proxy.withResolvedDefaults(config.PrefetchCount)
 
 	registerMu.Lock()
 	consumers[config.JobName] = proxy
@@ -62,7 +63,7 @@ func RegisterConsumer(ctx context.Context, consumer IConsumer, defaultStart bool
 	}
 }
 
-// StartAllConsumers starts all registered consumers by launching their respective daemons
+// StartAllConsumers launches all registered consumer daemons; WaitStop waits for them to exit.
 func StartAllConsumers(ctx context.Context) {
 	registerMu.Lock()
 	defer registerMu.Unlock()
@@ -75,6 +76,7 @@ func StartAllConsumers(ctx context.Context) {
 	}
 
 	for _, proxy := range consumers {
+		consumerWg.Add(1)
 		go proxy.StartDaemon(ctx)
 	}
 }
@@ -96,52 +98,48 @@ func GetConsumerSwitch(jobName string) bool {
 	return false
 }
 
-// RegisterProducer creates a new managed producer with the given config
-// The producer's lifecycle is tied to the provided context and it contributes to the global WaitGroup
+// RegisterProducer creates a managed producer; registrations in flight when WaitStop starts are closed by it.
 func RegisterProducer(ctx context.Context, config ProducerConfig) (IProducer, error) {
 	log := common.LoggerCtx(ctx)
 	log.Info("Registering new managed producer.", "endpoint", config.Endpoint, "topics", config.Topics)
+
+	producerLifecycleMu.RLock()
+	defer producerLifecycleMu.RUnlock()
 
 	p, err := createProducer(ctx, config)
 	if err != nil {
 		return nil, err
 	}
 
-	// Register producer in global map
 	producersMu.Lock()
 	producers[p.GetID()] = p
 	producersMu.Unlock()
 
-	globalWg.Add(1)
 	log.Info("Managed producer registered and started successfully.", "id", p.GetID())
 	return p, nil
 }
 
-// WaitStop blocks until all registered consumers and managed producers have stopped
-// This is typically called at the end of the application's main function for graceful shutdown
+// WaitStop waits for all consumer daemons (and their sessions) to exit, then closes registered producers.
+// Cancel the consumer context before calling WaitStop; registrations after its snapshot belong to the next lifecycle.
 func WaitStop() {
 	log := common.Logger()
-	log.Info("Waiting for all consumers and producers to stop...")
+	log.Info("Waiting for all consumers to stop...")
+	consumerWg.Wait()
 
-	// First copy the producers list to avoid calling Close while holding the lock
-	var producersToClose []IProducer
-
-	producersMu.RLock()
+	producerLifecycleMu.Lock()
+	producersMu.Lock()
+	producersToClose := make([]IProducer, 0, len(producers))
 	for _, p := range producers {
 		producersToClose = append(producersToClose, p)
 	}
-	producersMu.RUnlock()
+	producersMu.Unlock()
+	producerLifecycleMu.Unlock()
 
-	// Close all producers (without holding the lock)
-	log.Debug("Closing all producers...", "count", len(producersToClose))
+	log.Debug("Closing producers...", "count", len(producersToClose))
 	for _, p := range producersToClose {
-		// The Close method will handle logging internally
 		_ = p.Close()
 	}
 
-	// Wait for all consumer and producer goroutines to exit
-	log.Debug("Waiting for all goroutines to exit...")
-	globalWg.Wait()
 	log.Info("All consumers and producers have stopped.")
 	zlogger.Sync()
 }
@@ -154,8 +152,7 @@ func removeProducer(id string) {
 	producersMu.Unlock()
 }
 
-// createProducer is an internal function that initializes and starts a RocketMQ producer client
-// It also sets up a goroutine to close the producer when the parent context is cancelled
+// createProducer initializes and starts a RocketMQ producer client.
 func createProducer(ctx context.Context, config ProducerConfig) (IProducer, error) {
 	log := common.LoggerCtx(ctx)
 	rmqConfig := config.toRocketMQConfig()
@@ -177,7 +174,6 @@ func createProducer(ctx context.Context, config ProducerConfig) (IProducer, erro
 	log.Info("RocketMQ producer client created and started successfully.", "endpoint", config.Endpoint)
 	p := &producer{
 		client: rmqProducer,
-		wg:     &globalWg,
 		id:     fmt.Sprintf("producer-%s", common.GenLogID()),
 	}
 
